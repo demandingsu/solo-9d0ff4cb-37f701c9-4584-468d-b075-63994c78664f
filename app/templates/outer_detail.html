@@ -15,6 +15,64 @@
   {% endif %}
 </section>
 
+{% if warming %}
+<section class="card">
+  <h2>回温登记（本轮封箱）</h2>
+  {% if warming.max_delta is none %}
+    <p class="muted">尚未登记允许的最大箱内外温差。未登记回温的箱开箱时不做回温校验，照常开。</p>
+  {% else %}
+    <p>允许的最大箱内外温差：<strong>{{ '%g'|format(warming.max_delta) }}℃</strong>
+       <span class="muted">（从最新读数往前连续达标须覆盖 ≥30 分钟；相邻采样及末次采样到开箱的间隔须 ≤15 分钟）</span></p>
+  {% endif %}
+  <form method="post" action="{{ url_for('warming_config', oid=outer.id) }}" class="inline">
+    <input name="max_delta" type="number" step="0.1" min="0" placeholder="允许最大温差 ℃" required>
+    <button type="submit">保存允许温差</button>
+  </form>
+
+  <h3>录入回温读数</h3>
+  <form method="post" action="{{ url_for('add_warming_reading', oid=outer.id) }}" class="inline">
+    <input name="measured_at" type="datetime-local" step="60" required>
+    <input name="inner_temp" type="number" step="0.1" placeholder="箱内温度 ℃" required>
+    <input name="room_temp" type="number" step="0.1" placeholder="室温 ℃" required>
+    <button type="submit">按实测时刻录入</button>
+  </form>
+
+  {% if warming.readings %}
+  <table>
+    <thead><tr><th>实测时刻</th><th>箱内 ℃</th><th>室温 ℃</th><th>温差 ℃</th><th>判定</th><th>入库时间</th></tr></thead>
+    <tbody>
+    {% for r in warming.readings %}
+      <tr>
+        <td>{{ r.measured_at }}</td>
+        <td>{{ '%g'|format(r.inner_temp) }}</td>
+        <td>{{ '%g'|format(r.room_temp) }}</td>
+        <td>{{ '%.1f'|format(r.delta) }}</td>
+        <td>
+          {% if warming.max_delta is none %}<span class="muted">—</span>
+          {% elif r.qualified %}<span class="tag open">达标</span>
+          {% else %}<span class="tag sealed">超限</span>{% endif %}
+        </td>
+        <td class="muted">{{ r.created_at }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">本轮尚无回温读数。</p>
+  {% endif %}
+
+  {% if warming.verdict %}
+    {% set ok, reason, span, since = warming.verdict %}
+    {% if ok %}
+    <p class="flash ok">当前已满足开箱回温条件：连续达标覆盖 {{ '%.0f'|format(span) }} 分钟，
+       末次采样在 {{ '%.0f'|format(since) }} 分钟前。提交开箱时将以届时已入库的读数重新判定。</p>
+    {% else %}
+    <p class="flash error">当前不满足开箱条件：{{ reason }}</p>
+    {% endif %}
+  {% endif %}
+</section>
+{% endif %}
+
 <section class="card">
   <h2>箱内清单（{{ inners|length }} 只内箱）</h2>
   <table>
@@ -82,17 +140,18 @@
 <section class="card">
   <h2>封箱历史</h2>
   <table>
-    <thead><tr><th>外封条号</th><th>封存时间</th><th>开箱时间</th><th></th></tr></thead>
+    <thead><tr><th>外封条号</th><th>封存时间</th><th>开箱时间</th><th>允许温差</th><th></th></tr></thead>
     <tbody>
     {% for s in seals %}
       <tr>
         <td>{{ s.seal_no }}</td>
         <td>{{ s.sealed_at }}</td>
         <td>{{ s.opened_at or '（在封）' }}</td>
+        <td>{{ '%g℃'|format(s.max_delta) if s.max_delta is not none else '—' }}</td>
         <td><a href="{{ url_for('seal_snapshot', sid=s.id) }}">当时清单</a></td>
       </tr>
     {% else %}
-      <tr><td colspan="4" class="muted">尚无封箱记录</td></tr>
+      <tr><td colspan="5" class="muted">尚无封箱记录</td></tr>
     {% endfor %}
     </tbody>
   </table>

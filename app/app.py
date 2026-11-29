@@ -10,10 +10,20 @@
   内箱归属不变。
 - 封外箱采用乐观核对：页面渲染时给出清单摘要哈希，提交时重算比对，
   本箱清单变了就退回重核；哈希只含本箱内容，别的箱变动不影响。
+
+回温开箱规则（外箱从低温库运到展厅后）：
+- 每轮封箱（outer_seals 一行）可登记允许的最大箱内外温差 max_delta；
+  未登记的箱开箱不做回温校验，照常开。
+- 在封期间按实测时刻录入箱内温度/室温；读数挂在入库时所处的轮次上，
+  开箱后该轮停止收录，再次封箱只看新一轮读数。
+- 开箱判定在提交时按本轮已入库读数现算：从最新一笔往前，连续达标
+  （温差≤max_delta）且相邻间隔≤15 分钟的读数须覆盖≥30 分钟，
+  且末次采样距开箱≤15 分钟；事后补录的超限读数落在窗口内同样打断。
 """
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -52,13 +62,90 @@ CREATE TABLE IF NOT EXISTS outer_seals (
     seal_no       TEXT NOT NULL,
     sealed_at     TEXT NOT NULL,
     opened_at     TEXT,
+    max_delta     REAL,
     manifest_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS warming_readings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    seal_id     INTEGER NOT NULL REFERENCES outer_seals (id),
+    measured_at TEXT NOT NULL,
+    inner_temp  REAL NOT NULL,
+    room_temp   REAL NOT NULL,
+    created_at  TEXT NOT NULL
 );
 """
 
 
 def now():
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------- 回温判定 ----------
+
+WARM_SPAN_MIN = 30  # 连续达标读数须覆盖的分钟数
+WARM_GAP_MIN = 15   # 相邻采样、末次采样到开箱允许的最大间隔分钟数
+
+
+def parse_ts(s):
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+
+
+def parse_measured(s):
+    """解析实测时刻：接受 datetime-local（YYYY-MM-DDTHH:MM）或空格分隔、可带秒。"""
+    s = (s or "").strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def evaluate_warming(readings, max_delta, now_dt):
+    """判定本轮回温是否满足开箱条件。
+
+    readings 须按 (measured_at, id) 升序。返回 (ok, reason, span_min, since_last_min)，
+    ok=False 时 reason 为具体未达标原因。
+    """
+    if not readings:
+        return False, "本轮尚未录入任何回温读数", 0.0, None
+
+    def delta_of(r):
+        return abs(r["inner_temp"] - r["room_temp"])
+
+    last = readings[-1]
+    since_last = (now_dt - parse_ts(last["measured_at"])).total_seconds() / 60
+    if delta_of(last) > max_delta:
+        return (False,
+                f"最新一笔读数（{last['measured_at']}）箱内外温差 {delta_of(last):.1f}℃ "
+                f"超过允许的 {max_delta:g}℃",
+                0.0, since_last)
+    # 从最新一笔往前，连续达标且相邻间隔 ≤15 分钟的读数构成有效区间；
+    # 超限读数或过大间隔（含事后补录落在窗口内的）都会截断该区间
+    run = [last]
+    cause = ""
+    for i in range(len(readings) - 2, -1, -1):
+        prev, nxt = readings[i], readings[i + 1]
+        gap = (parse_ts(nxt["measured_at"]) - parse_ts(prev["measured_at"])).total_seconds() / 60
+        if gap > WARM_GAP_MIN:
+            cause = (f"{prev['measured_at']} 与 {nxt['measured_at']} 的采样间隔 "
+                     f"{gap:.0f} 分钟超过 {WARM_GAP_MIN} 分钟")
+            break
+        if delta_of(prev) > max_delta:
+            cause = f"{prev['measured_at']} 的读数超限（温差 {delta_of(prev):.1f}℃）"
+            break
+        run.append(prev)
+    span = (parse_ts(run[0]["measured_at"]) - parse_ts(run[-1]["measured_at"])).total_seconds() / 60
+    if span < WARM_SPAN_MIN:
+        tail = f"（{cause}）" if cause else ""
+        return (False,
+                f"从最新读数往前连续达标仅覆盖 {span:.0f} 分钟{tail}，不足 {WARM_SPAN_MIN} 分钟",
+                span, since_last)
+    if since_last > WARM_GAP_MIN:
+        return (False,
+                f"距末次采样已 {since_last:.0f} 分钟，超过 {WARM_GAP_MIN} 分钟上限，请重新采样后再开箱",
+                span, since_last)
+    return True, "", span, since_last
 
 
 def create_app(db_path=None):
@@ -70,6 +157,10 @@ def create_app(db_path=None):
     with sqlite3.connect(app.config["DB_PATH"]) as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        # 旧库迁移：outer_seals 补 max_delta 列（新库已由 SCHEMA 建好）
+        cols = {r[1] for r in c.execute("PRAGMA table_info(outer_seals)")}
+        if "max_delta" not in cols:
+            c.execute("ALTER TABLE outer_seals ADD COLUMN max_delta REAL")
 
     def get_db():
         if "db" not in g:
@@ -108,6 +199,40 @@ def create_app(db_path=None):
     def manifest_hash(manifest):
         blob = json.dumps(manifest, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def active_round(conn, outer_id):
+        """当前在封的轮次（outer_seals 中 opened_at 为空的最新一行）。"""
+        return conn.execute(
+            """SELECT * FROM outer_seals
+                WHERE outer_box_id=? AND opened_at IS NULL
+                ORDER BY id DESC LIMIT 1""",
+            (outer_id,),
+        ).fetchone()
+
+    def round_readings(conn, seal_id):
+        return conn.execute(
+            "SELECT * FROM warming_readings WHERE seal_id=? ORDER BY measured_at, id",
+            (seal_id,),
+        ).fetchall()
+
+    def warming_view(conn, outer):
+        """详情页回温区数据：仅在封且有在封轮次时返回。"""
+        if outer["status"] != "sealed":
+            return None
+        rnd = active_round(conn, outer["id"])
+        if rnd is None:
+            return None
+        max_delta = rnd["max_delta"]
+        readings = [
+            {**dict(r),
+             "delta": abs(r["inner_temp"] - r["room_temp"]),
+             "qualified": max_delta is not None
+                          and abs(r["inner_temp"] - r["room_temp"]) <= max_delta}
+            for r in round_readings(conn, rnd["id"])
+        ]
+        verdict = (evaluate_warming(round_readings(conn, rnd["id"]), max_delta, datetime.now())
+                   if max_delta is not None else None)
+        return {"round": rnd, "max_delta": max_delta, "readings": readings, "verdict": verdict}
 
     # ---------- 页面 ----------
 
@@ -162,6 +287,7 @@ def create_app(db_path=None):
             seals=seals,
             manifest=manifest,
             manifest_hash=manifest_hash(manifest),
+            warming=warming_view(conn, outer),
         )
 
     @app.route("/inner/<int:iid>")
@@ -426,6 +552,75 @@ def create_app(db_path=None):
             raise
         return redirect(url_for("outer_detail", oid=oid))
 
+    # ---------- 回温：允许温差 / 读数收录 ----------
+
+    @app.route("/outer/<int:oid>/warming/config", methods=["POST"])
+    def warming_config(oid):
+        raw = request.form.get("max_delta", "").strip()
+        conn = get_db()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            outer = conn.execute("SELECT * FROM outer_boxes WHERE id=?", (oid,)).fetchone()
+            if outer is None:
+                abort(404)
+            rnd = active_round(conn, oid) if outer["status"] == "sealed" else None
+            try:
+                max_delta = float(raw)
+            except ValueError:
+                max_delta = None
+            if rnd is None:
+                flash("外箱未在封，不能登记回温参数", "error")
+            elif max_delta is None or not math.isfinite(max_delta) or max_delta < 0:
+                flash("最大温差须为不小于 0 的数字", "error")
+            else:
+                conn.execute(
+                    "UPDATE outer_seals SET max_delta=? WHERE id=?", (max_delta, rnd["id"])
+                )
+                flash(f"本轮允许的最大箱内外温差已设为 {max_delta:g}℃", "ok")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        return redirect(url_for("outer_detail", oid=oid))
+
+    @app.route("/outer/<int:oid>/warming/readings", methods=["POST"])
+    def add_warming_reading(oid):
+        measured = parse_measured(request.form.get("measured_at", ""))
+        try:
+            inner_t = float(request.form.get("inner_temp", "").strip())
+            room_t = float(request.form.get("room_temp", "").strip())
+        except ValueError:
+            inner_t = room_t = None
+        conn = get_db()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            outer = conn.execute("SELECT * FROM outer_boxes WHERE id=?", (oid,)).fetchone()
+            if outer is None:
+                abort(404)
+            # 规则：开箱后本轮停止收录；读数归入入库时在封的轮次
+            rnd = active_round(conn, oid) if outer["status"] == "sealed" else None
+            if rnd is None:
+                flash("外箱未在封，本轮回温已停止收录", "error")
+            elif measured is None:
+                flash("实测时刻格式不正确", "error")
+            elif measured > datetime.now():
+                flash("实测时刻不能晚于当前时刻", "error")
+            elif inner_t is None or not (math.isfinite(inner_t) and math.isfinite(room_t)):
+                flash("箱内温度和室温须为数字", "error")
+            else:
+                conn.execute(
+                    """INSERT INTO warming_readings (seal_id, measured_at, inner_temp, room_temp, created_at)
+                       VALUES (?,?,?,?,?)""",
+                    (rnd["id"], measured.strftime("%Y-%m-%d %H:%M:%S"), inner_t, room_t, now()),
+                )
+                flash(f"已录入 {measured:%Y-%m-%d %H:%M} 的读数"
+                      f"（箱内 {inner_t:g}℃，室温 {room_t:g}℃）", "ok")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        return redirect(url_for("outer_detail", oid=oid))
+
     # ---------- 外箱：封箱 / 开箱 ----------
 
     @app.route("/outer/<int:oid>/seal", methods=["POST"])
@@ -474,15 +669,28 @@ def create_app(db_path=None):
             if outer["status"] != "sealed":
                 flash("外箱未封箱", "error")
             else:
-                conn.execute(
-                    "UPDATE outer_seals SET opened_at=? WHERE outer_box_id=? AND opened_at IS NULL",
-                    (now(), oid),
-                )
-                # 只动外箱状态与封条；内箱封条保持不动
-                conn.execute(
-                    "UPDATE outer_boxes SET status='open', seal_no=NULL WHERE id=?", (oid,)
-                )
-                flash(f"外箱 {outer['code']} 已开箱，内箱封条保持完好；旧外封条号仍可回查清单", "ok")
+                # 回温校验：本轮登记了允许温差才判定；未登记的箱照常开。
+                # 以提交时本轮已入库的读数为准，事务内读取，与开箱写入一并串行化。
+                rnd = active_round(conn, oid)
+                block = None
+                if rnd is not None and rnd["max_delta"] is not None:
+                    ok, reason, _, _ = evaluate_warming(
+                        round_readings(conn, rnd["id"]), rnd["max_delta"], datetime.now()
+                    )
+                    if not ok:
+                        block = reason
+                if block:
+                    flash(f"回温条件未满足，保持封箱：{block}", "error")
+                else:
+                    conn.execute(
+                        "UPDATE outer_seals SET opened_at=? WHERE outer_box_id=? AND opened_at IS NULL",
+                        (now(), oid),
+                    )
+                    # 只动外箱状态与封条；内箱封条保持不动
+                    conn.execute(
+                        "UPDATE outer_boxes SET status='open', seal_no=NULL WHERE id=?", (oid,)
+                    )
+                    flash(f"外箱 {outer['code']} 已开箱，内箱封条保持完好；旧外封条号仍可回查清单", "ok")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")

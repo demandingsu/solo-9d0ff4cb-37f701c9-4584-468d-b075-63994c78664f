@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
 
 import requests
 
@@ -47,6 +48,19 @@ def db_one(db, sql, args=()):
 def manifest_hash_of(html):
     m = re.search(r'name="manifest_hash" value="([0-9a-f]+)"', html)
     return m.group(1) if m else None
+
+
+def seal_box(s, oid, seal_no):
+    """按页面核对号封箱，返回响应。"""
+    h = manifest_hash_of(s.get(f"{BASE}/outer/{oid}").text)
+    return s.post(f"{BASE}/outer/{oid}/seal", data={"seal_no": seal_no, "manifest_hash": h})
+
+
+def add_reading(s, oid, measured_dt, inner, room):
+    return s.post(f"{BASE}/outer/{oid}/warming/readings", data={
+        "measured_at": measured_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "inner_temp": str(inner), "room_temp": str(room),
+    })
 
 
 def main():
@@ -200,6 +214,113 @@ def main():
         s.post(f"{BASE}/outer/2/seal", data={"seal_no": "WS-201", "manifest_hash": h})  # 封 W-B（含 N-3）
         r = s.post(f"{BASE}/outer/2/remove", data={"inner_id": "3"})
         check("T9 已封外箱不能取出", "不能取出" in r.text)
+
+        # ---- T10 未登记回温的箱照常开 ----
+        s.post(f"{BASE}/outer", data={"code": "W-C"})
+        cid = db_one(db, "SELECT id FROM outer_boxes WHERE code='W-C'")[0]
+        seal_box(s, cid, "WS-400")
+        r = s.get(f"{BASE}/outer/{cid}")
+        check("T10 在封详情页出现回温登记区", "回温登记" in r.text)
+        r = s.post(f"{BASE}/outer/{cid}/open")
+        check("T10 未登记回温的箱照常开", "已开箱" in r.text)
+
+        # ---- T11 登记了允许温差但无读数：开箱被拒并保持封箱 ----
+        seal_box(s, cid, "WS-401")
+        r = s.post(f"{BASE}/outer/{cid}/warming/config", data={"max_delta": "2"})
+        check("T11 本轮允许温差登记成功", "已设为" in r.text)
+        r = s.post(f"{BASE}/outer/{cid}/warming/config", data={"max_delta": "-1"})
+        check("T11 负温差被拒", "不小于 0" in r.text)
+        r = s.post(f"{BASE}/outer/{cid}/open")
+        check("T11 无读数开箱被拒并提示原因", "保持封箱" in r.text and "尚未录入" in r.text)
+        st = db_one(db, "SELECT status FROM outer_boxes WHERE id=?", (cid,))[0]
+        check("T11 拒开后外箱仍封箱", st == "sealed", st)
+
+        # ---- T12 读数录入校验：未来时刻 / 非数字 ----
+        r = add_reading(s, cid, datetime.now() + timedelta(minutes=10), 5, 7)
+        check("T12 未来实测时刻被拒", "不能晚于当前时刻" in r.text)
+        r = s.post(f"{BASE}/outer/{cid}/warming/readings",
+                   data={"measured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                         "inner_temp": "abc", "room_temp": "7"})
+        check("T12 非数字温度被拒", "须为数字" in r.text)
+        n = db_one(db, "SELECT COUNT(*) FROM warming_readings")[0]
+        check("T12 非法读数未入库", n == 0, f"n={n}")
+
+        # ---- T13 事后补录的超限读数落在窗口内，打断连续达标 ----
+        t0 = datetime.now()
+        for mins, it, rt in ((-35, 5.0, 6.0), (-20, 5.5, 6.0), (-5, 6.0, 6.5)):
+            add_reading(s, cid, t0 + timedelta(minutes=mins), it, rt)
+        r = s.get(f"{BASE}/outer/{cid}")
+        check("T13 达标时页面预览显示已满足", "已满足开箱回温条件" in r.text)
+        r = add_reading(s, cid, t0 + timedelta(minutes=-22), 12.0, 7.0)  # 补录：温差 5 > 2
+        check("T13 超限补录本身可入库", "已录入" in r.text)
+        r = s.post(f"{BASE}/outer/{cid}/open")
+        check("T13 窗口内超限补录打断连续达标", "保持封箱" in r.text and "不足 30 分钟" in r.text
+              and "超限" in r.text)
+        st = db_one(db, "SELECT status FROM outer_boxes WHERE id=?", (cid,))[0]
+        check("T13 打断后仍保持封箱", st == "sealed", st)
+
+        # ---- T14 相邻采样间隔超 15 分钟，连续区间被截断 ----
+        s.post(f"{BASE}/outer", data={"code": "W-D"})
+        did = db_one(db, "SELECT id FROM outer_boxes WHERE code='W-D'")[0]
+        seal_box(s, did, "WS-410")
+        s.post(f"{BASE}/outer/{did}/warming/config", data={"max_delta": "2"})
+        t0 = datetime.now()
+        for mins in (-40, -20, -5):  # -40 与 -20 间隔 20 分钟
+            add_reading(s, did, t0 + timedelta(minutes=mins), 5.0, 6.0)
+        r = s.post(f"{BASE}/outer/{did}/open")
+        check("T14 采样间隔超 15 分钟被拒", "保持封箱" in r.text and "采样间隔" in r.text)
+
+        # ---- T15 末次采样距开箱超 15 分钟 ----
+        s.post(f"{BASE}/outer", data={"code": "W-E"})
+        eid = db_one(db, "SELECT id FROM outer_boxes WHERE code='W-E'")[0]
+        seal_box(s, eid, "WS-420")
+        s.post(f"{BASE}/outer/{eid}/warming/config", data={"max_delta": "2"})
+        t0 = datetime.now()
+        for mins in (-50, -35, -20):  # 覆盖 30 分钟，但末次在 20 分钟前
+            add_reading(s, eid, t0 + timedelta(minutes=mins), 5.0, 6.0)
+        r = s.post(f"{BASE}/outer/{eid}/open")
+        check("T15 末次采样超 15 分钟被拒", "保持封箱" in r.text and "末次采样" in r.text)
+
+        # ---- T16 最新一笔读数超限 ----
+        s.post(f"{BASE}/outer", data={"code": "W-F"})
+        fid = db_one(db, "SELECT id FROM outer_boxes WHERE code='W-F'")[0]
+        seal_box(s, fid, "WS-421")
+        s.post(f"{BASE}/outer/{fid}/warming/config", data={"max_delta": "2"})
+        t0 = datetime.now()
+        for mins, it, rt in ((-35, 5.0, 6.0), (-20, 5.5, 6.0), (-5, 12.0, 6.0)):
+            add_reading(s, fid, t0 + timedelta(minutes=mins), it, rt)
+        r = s.post(f"{BASE}/outer/{fid}/open")
+        check("T16 最新读数超限被拒", "保持封箱" in r.text and "最新一笔" in r.text)
+
+        # ---- T17 条件满足可开箱；开箱后本轮停止收录 ----
+        s.post(f"{BASE}/outer", data={"code": "W-G"})
+        gid = db_one(db, "SELECT id FROM outer_boxes WHERE code='W-G'")[0]
+        seal_box(s, gid, "WS-430")
+        s.post(f"{BASE}/outer/{gid}/warming/config", data={"max_delta": "2"})
+        t0 = datetime.now()
+        for mins in (-35, -20, -5):
+            add_reading(s, gid, t0 + timedelta(minutes=mins), 5.0, 6.0)
+        r = s.post(f"{BASE}/outer/{gid}/open")
+        check("T17 回温达标可开箱", "已开箱" in r.text)
+        opened = db_one(db, "SELECT opened_at FROM outer_seals WHERE seal_no='WS-430'")[0]
+        check("T17 开箱时间落库", opened is not None)
+        r = add_reading(s, gid, datetime.now(), 5.0, 6.0)
+        check("T17 开箱后本轮停止收录", "停止收录" in r.text)
+        n = db_one(db, """SELECT COUNT(*) FROM warming_readings w
+                            JOIN outer_seals os ON os.id=w.seal_id
+                           WHERE os.seal_no='WS-430'""")[0]
+        check("T17 开箱后的读数未入库", n == 3, f"n={n}")
+
+        # ---- T18 再次封箱只看新一轮读数 ----
+        seal_box(s, gid, "WS-431")
+        s.post(f"{BASE}/outer/{gid}/warming/config", data={"max_delta": "2"})
+        r = s.post(f"{BASE}/outer/{gid}/open")
+        check("T18 新一轮无读数开箱被拒（旧轮读数不算）", "保持封箱" in r.text and "尚未录入" in r.text)
+        t0 = datetime.now()
+        for mins in (-35, -20, -5):
+            add_reading(s, gid, t0 + timedelta(minutes=mins), 5.0, 6.0)
+        r = s.post(f"{BASE}/outer/{gid}/open")
+        check("T18 新一轮读数达标后开箱", "已开箱" in r.text)
 
         print(f"\n通过 {len(passed)} 项，失败 {len(failed)} 项")
         return 1 if failed else 0
